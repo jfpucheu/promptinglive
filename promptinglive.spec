@@ -18,6 +18,7 @@ a = Analysis(
         ('fonts', 'fonts'),
         ('web', 'web'),        # client iPad servi par web_server.py
         ('assets', 'assets'),  # icônes du thème (theme.py)
+        ('LICENSE', '.'),      # la GPL impose de fournir sa licence avec les binaires
     ],
     hiddenimports=[
         'PyQt6.QtCore',
