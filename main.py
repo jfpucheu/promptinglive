@@ -312,6 +312,9 @@ class _PedalFilter(QObject):
         # is_up
         self._bottom_count = 0
         if self._at_top(view):
+            if prompters[0].current_index <= 0:
+                self._top_count = 0   # déjà au début du concert : rien avant
+                return True
             self._top_count += 1
             if self._top_count >= 2:
                 self._top_count = 0
@@ -323,7 +326,7 @@ class _PedalFilter(QObject):
             self._top_count = 0
             view._smooth_scroll(-self._scroll_px)
         return True
-from renderer import render_html
+from renderer import render_blocks
 from web_server import PromptWebServer
 from editor import EditorWindow
 
@@ -415,6 +418,9 @@ class PrompterView(QTextBrowser):
         self._anim.setEndValue(target)
         self._anim.start()
 
+    def stop_scroll_animation(self):
+        self._anim.stop()
+
     def scroll_to_block(self, block_number: int):
         """Anime vers la position absolue du bloc N (iPad scroll_block — zoom-indépendant)."""
         doc = self.document()
@@ -504,6 +510,7 @@ class PrompterWindow(QMainWindow):
         self._on_autoscroll = on_autoscroll  # callable(active: bool)
         self._scroll_speed  = scroll_speed
         self._font_family   = font_family
+        self._sources: list = []  # repère de chaque bloc affiché (render_blocks)
         self._default_autoscroll_speed: int = 3  # remplacée par « Vitesse: » d'une chanson
 
         self._watcher = QFileSystemWatcher()
@@ -679,11 +686,11 @@ class PrompterWindow(QMainWindow):
 
     def _zoom_in(self):
         self._zoom = min(self.ZOOM_MAX, round(self._zoom + self.ZOOM_STEP, 2))
-        self._display(self.current_index)
+        self._redisplay()
 
     def _zoom_out(self):
         self._zoom = max(self.ZOOM_MIN, round(self._zoom - self.ZOOM_STEP, 2))
-        self._display(self.current_index)
+        self._redisplay()
 
     def _toggle_chords(self):
         if not 0 <= self.current_index < len(self.songs):
@@ -691,7 +698,7 @@ class PrompterWindow(QMainWindow):
         song = self.songs[self.current_index]
         current = song.show_chords if self._show_chords is None else self._show_chords
         self._show_chords = not current
-        self._display(self.current_index)
+        self._redisplay()
 
     # ── Auto-scroll ───────────────────────────────────────────────────────────
 
@@ -737,9 +744,7 @@ class PrompterWindow(QMainWindow):
             # Fichier en cours d'écriture ou invalide : on garde l'affichage actuel.
             print(f"[PromptingLive] Rechargement impossible : {e}", file=sys.stderr)
             return
-        pos = self.view.verticalScrollBar().value()
-        self._display(self.current_index)
-        self.set_scroll_pos(pos)
+        self._redisplay()
 
     def _chars_per_line(self, song: Song) -> int:
         font_name = self._font_family.split(",")[0].strip("' ")
@@ -753,15 +758,50 @@ class PrompterWindow(QMainWindow):
         return max(0, vp_w // char_w)
 
     def _redisplay(self):
+        """Réaffiche la chanson courante sans perdre la position de lecture."""
+        self._display(self.current_index, keep_position=True)
+
+    def _source_span(self, source: int) -> "tuple[float, float] | None":
+        """Haut et bas, en px, des blocs issus de la première ligne de repère ≥ source."""
+        found = next((s for s in self._sources if s >= source), None)
+        if found is None:
+            return None
+        doc = self.view.document()
+        layout = doc.documentLayout()
+        first = self._sources.index(found)
+        last = first + self._sources.count(found) - 1
+        # Le bas est le haut du bloc suivant : l'interligne laisse un vide entre deux blocs.
+        after = doc.findBlockByNumber(last + 1)
+        return (layout.blockBoundingRect(doc.findBlockByNumber(first)).top(),
+                layout.blockBoundingRect(after).top() if after.isValid()
+                else layout.documentSize().height())
+
+    def _reading_position(self) -> "tuple[int, float] | None":
+        """Ligne de chanson en haut de l'écran et part déjà défilée ; None si tout en haut."""
         pos = self.view.verticalScrollBar().value()
-        self._display(self.current_index)
-        self.view.verticalScrollBar().setValue(pos)
+        if pos <= 0:
+            return None
+        for source in sorted(set(self._sources)):
+            top, bottom = self._source_span(source)
+            if bottom > pos:
+                return source, (pos - top) / (bottom - top)
+        return None
+
+    def _restore_reading_position(self, position: "tuple[int, float] | None"):
+        y = 0
+        if position is not None:
+            span = self._source_span(position[0])
+            if span is None:   # la fin de la chanson a été supprimée
+                y = self.view.verticalScrollBar().maximum()
+            else:
+                y = round(span[0] + position[1] * (span[1] - span[0]))
+        self.view.verticalScrollBar().setValue(y)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._resize_timer.start()
 
-    def _display(self, index: int):
+    def _display(self, index: int, keep_position: bool = False):
         if not self.songs or index >= len(self.songs):
             return
         song = self.songs[index]
@@ -770,14 +810,25 @@ class PrompterWindow(QMainWindow):
         self.counter_label.setText(f"{index + 1} / {len(self.songs)}")
         show_chords = song.show_chords if self._show_chords is None else self._show_chords
         cpl = self._chars_per_line(song)
-        html = render_html(song, zoom=self._zoom, show_chords=show_chords,
-                           font_family=self._font_family, chars_per_line=cpl)
+        html, sources = render_blocks(song, zoom=self._zoom, show_chords=show_chords,
+                                      font_family=self._font_family, chars_per_line=cpl)
+        position = self._reading_position() if keep_position else None
+        # Un défilement animé en cours continuerait sur la nouvelle chanson.
+        self.view.stop_scroll_animation()
+        # Réaffichage sur place : les autres écrans ne doivent pas suivre les
+        # positions intermédiaires.
+        self.view._emit_enabled = not keep_position
         self.view.setHtml(html)
+        self._sources = sources
         self.view.set_auto_scroll_speed(
             song.speed if song.speed is not None else self._default_autoscroll_speed
         )
-        self.view.stop_auto_scroll()
-        self.view.verticalScrollBar().setValue(0)
+        if keep_position:
+            self._restore_reading_position(position)
+            self.view._emit_enabled = True
+        else:
+            self.view.stop_auto_scroll()
+            self.view.verticalScrollBar().setValue(0)
         if self._on_display:
             self._on_display(html)
 
@@ -1327,6 +1378,11 @@ class ControlWindow(QMainWindow):
     def _reload(self):
         if not self._last_dir:
             return
+        current_path = ""
+        if self._prompters:
+            p = self._prompters[0]
+            if 0 <= p.current_index < len(p.songs):
+                current_path = p.songs[p.current_index].file_path
         self.song_list.clear()
         try:
             self.songs = load_songs(self._last_dir)
@@ -1349,14 +1405,21 @@ class ControlWindow(QMainWindow):
             return
 
         # Prompteur en cours (ex. sauvegarde depuis l'éditeur pendant le concert) :
-        # on reste sur la même chanson au lieu de revenir à la première.
+        # on reste sur la même chanson, à la même position.
         if not self.songs:
             self._stop()
             return
-        index = min(self._prompters[0].current_index, len(self.songs) - 1)
+        index = next((i for i, s in enumerate(self.songs) if s.file_path == current_path), None)
         for p in self._prompters:
             p.songs = self.songs
-        self._on_navigate(index)
+        if index is None:   # chanson supprimée ou renommée
+            self._on_navigate(min(self._prompters[0].current_index, len(self.songs) - 1))
+            return
+        for p in self._prompters:
+            p.current_index = index
+            p._redisplay()
+        self.song_list.setCurrentRow(index)
+        self._web_server.push_navigate(index)
 
     # ── Synchronisation navigation + scroll ──────────────────────────────────
 
@@ -1382,6 +1445,9 @@ class ControlWindow(QMainWindow):
         for p in self._prompters:
             if p is not source:
                 p.set_scroll_pos(pos)
+        self._request_web_scroll(source)
+
+    def _request_web_scroll(self, source: PrompterWindow):
         self._web_scroll_source = source
         if not self._web_scroll_timer.isActive():
             self._web_scroll_timer.start()
@@ -1394,6 +1460,8 @@ class ControlWindow(QMainWindow):
     def _push_song(self, html: str):
         self._web_last_block = -1
         self._web_server.push_song(html)
+        if self._prompters:   # l'iPad affiche la chanson par le début : on lui redonne la position
+            self._request_web_scroll(self._prompters[0])
 
     def _launch(self, start_index: int = 0):
         if not self.songs:
@@ -1433,9 +1501,16 @@ class ControlWindow(QMainWindow):
     def _on_prompter_closed(self, window: PrompterWindow):
         """Une fenêtre prompteur fermée seule (Échap) : si c'était la dernière, on arrête proprement."""
         if window in self._prompters:
+            was_first = window is self._prompters[0]
             self._prompters.remove(window)
             if not self._prompters:
                 self._stop()
+            elif was_first:
+                # Le premier prompteur alimente l'iPad : le suivant prend le relais.
+                heir = self._prompters[0]
+                heir._on_display = self._push_song
+                heir._on_autoscroll = self._on_autoscroll_state
+                heir._redisplay()
 
     def _stop(self):
         self._close_prompters()

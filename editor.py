@@ -15,7 +15,10 @@ from PyQt6.QtGui import (
     QColor, QFont, QFontMetrics, QTextCharFormat, QKeySequence, QShortcut,
     QTextCursor, QTextBlockUserData, QTextBlockFormat,
 )
-from parsers import parse_prompt_text, read_prompt_file, transpose_chord
+from parsers import (
+    parse_prompt_text, read_prompt_file, transpose_chord, extract_chord_positions, is_chord_line,
+    _SECTION_RE, TRANSPOSE_MIN, TRANSPOSE_MAX, FONT_SIZE_MIN, FONT_SIZE_MAX,
+)
 import theme
 from renderer import _wrap_splits, _rebuild_chord_text, _transpose_chord_text, chord_slice_end
 
@@ -77,15 +80,30 @@ def _extract_header(content: str) -> str:
 # ── Métadonnées par bloc ──────────────────────────────────────────────────────
 
 class _BD(QTextBlockUserData):
+    """Métadonnées d'un bloc.
+
+    Une ligne plus large que la fenêtre est affichée en plusieurs blocs : le
+    premier porte split='head', les suivants split='cont'. À l'enregistrement,
+    _extract_content() les recolle à partir du texte affiché, donc avec les
+    modifications faites dans n'importe quel morceau.
+    """
+
     def __init__(self, tag='', is_section=False, is_chord=False, is_note=False,
-                 is_split=False, full_text=''):
+                 split='', shown='', source='', names=None):
         super().__init__()
         self.tag        = tag
         self.is_section = is_section
         self.is_chord   = is_chord
         self.is_note    = is_note
-        self.is_split   = is_split    # True = bloc de continuation (display only)
-        self.full_text  = full_text   # texte original complet sur le 1er bloc d'une paire scindée
+        self.split      = split
+        self.shown      = shown         # texte affiché à la construction du bloc
+        self.source     = source        # accords d'origine (non transposés) correspondant à `shown`
+        self.names      = names or {}   # {accord affiché: accord d'origine}
+
+    def copy_for_new_line(self) -> "_BD":
+        return _BD(tag=self.tag, is_section=self.is_section, is_chord=self.is_chord,
+                   is_note=self.is_note, split='head' if self.split else '',
+                   shown=self.shown, source=self.source, names=self.names)
 
 
 # ── Bouton couleur ────────────────────────────────────────────────────────────
@@ -131,6 +149,9 @@ class _SongEdit(QTextEdit):
         self._lyrics_size: float = 28.0
         self._font_family: str = "Courier New"
         self.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        # Collage en texte brut : le HTML d'un site apportait ses polices et des
+        # sauts de ligne (U+2028) qui collaient toutes les paroles sur une ligne.
+        self.setAcceptRichText(False)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -139,7 +160,20 @@ class _SongEdit(QTextEdit):
             fmt.setFontPointSize(self._lyrics_size)
             fmt.setFontWeight(700)
             fmt.setFontFamilies([self._font_family])
-            self.textCursor().insertBlock(QTextBlockFormat(), fmt)
+            cursor = self.textCursor()
+            cursor.beginEditBlock()
+            cursor.removeSelectedText()
+            data = cursor.block().userData()
+            at_start, at_end = cursor.atBlockStart(), cursor.atBlockEnd()
+            cursor.insertBlock(QTextBlockFormat(), fmt)
+            # Qt laisse les métadonnées sur la ligne du haut : le texte descendu
+            # sur la nouvelle ligne garde les siennes (prénom, accords…).
+            if data is not None and not at_end and (at_start or not data.is_section):
+                cursor.block().setUserData(data.copy_for_new_line())
+            else:
+                cursor.block().setUserData(_BD())
+            cursor.endEditBlock()
+            self.setTextCursor(cursor)
         else:
             super().keyPressEvent(event)
 
@@ -182,7 +216,7 @@ class _SettingsPanel(QScrollArea):
         self._titre.textChanged.connect(self.meta_changed)
         self._add_row("Titre", self._titre)
 
-        self._sz_transpose = self._spinbox(-12, 12)
+        self._sz_transpose = self._spinbox(TRANSPOSE_MIN, TRANSPOSE_MAX)
         self._sz_transpose.setSuffix(" ½t")
         self._sz_transpose.valueChanged.connect(self.transpose_changed)
         self._sz_transpose.valueChanged.connect(lambda _: self.meta_changed.emit())
@@ -197,15 +231,15 @@ class _SettingsPanel(QScrollArea):
         # ── Tailles ───────────────────────────────────────────────────────────
         self._vbox.addWidget(self._sep_label("TAILLES (px)"))
 
-        self._sz_lyrics = self._spinbox(8, 144)
+        self._sz_lyrics = self._spinbox(FONT_SIZE_MIN, FONT_SIZE_MAX)
         self._sz_lyrics.valueChanged.connect(self.font_lyrics_changed)
         self._add_row("Paroles", self._sz_lyrics)
 
-        self._sz_chords = self._spinbox(8, 144)
+        self._sz_chords = self._spinbox(FONT_SIZE_MIN, FONT_SIZE_MAX)
         self._sz_chords.valueChanged.connect(self.font_chords_changed)
         self._add_row("Accords", self._sz_chords)
 
-        self._sz_section = self._spinbox(8, 144)
+        self._sz_section = self._spinbox(FONT_SIZE_MIN, FONT_SIZE_MAX)
         self._sz_section.valueChanged.connect(self.font_section_changed)
         self._add_row("Sections", self._sz_section)
 
@@ -397,6 +431,7 @@ class EditorWindow(QMainWindow):
         self._current_path = ""
         self._modified     = False
         self._song         = None
+        self._shown_transpose = 0   # transposition appliquée aux accords affichés
 
         self.setWindowTitle("PromptingLive — Éditeur")
         self.setStyleSheet(theme.STYLESHEET)
@@ -556,11 +591,11 @@ class EditorWindow(QMainWindow):
             raw = read_prompt_file(path)
         except Exception as e:
             self._set_status(f"Erreur : {e}"); return
-        self._current_path = path
         try:
             song = parse_prompt_text(raw, path)
         except Exception as e:
             self._set_status(f"Parse : {e}"); return
+        self._current_path = path
         self._song = song
         self._edit._lyrics_size = float(song.font_lyrics)
         self._edit._font_family = self._font_family
@@ -617,6 +652,9 @@ class EditorWindow(QMainWindow):
 
     def _build_document(self, song):
         self._edit.blockSignals(True)
+        # Le chargement n'est pas annulable : Cmd+Z effaçait la chanson ouverte.
+        self._edit.setUndoRedoEnabled(False)
+        self._shown_transpose = song.transpose
         self._edit.clear()
         cursor = self._edit.textCursor()
         first = True
@@ -640,16 +678,17 @@ class EditorWindow(QMainWindow):
                 fmt_lbl.setFontFamilies([self._font_family])
                 cursor.insertText(f"[{section.label}]", fmt_lbl)
 
-                if section.singer:
-                    tag_color = song.tags.get(section.singer.lower(), song.section_color)
+                section_tag = section.singer or section.tag
+                if section_tag:
+                    tag_color = song.tags.get(section_tag.lower(), song.section_color)
                     fmt_sg = QTextCharFormat()
                     fmt_sg.setForeground(QColor(tag_color))
                     fmt_sg.setFontPointSize(float(song.font_section))
                     fmt_sg.setFontWeight(700)
                     fmt_sg.setFontFamilies([self._font_family])
-                    cursor.insertText(f" ▸ {section.singer}", fmt_sg)
+                    cursor.insertText(f" ▸ {section_tag}", fmt_sg)
 
-                cursor.block().setUserData(_BD(tag=section.singer or "", is_section=True))
+                cursor.block().setUserData(_BD(tag=section_tag or "", is_section=True))
 
             lines = section.lines
             idx = 0
@@ -658,7 +697,7 @@ class EditorWindow(QMainWindow):
 
                 if line.is_note:
                     self._ins(cursor, line.text, "#666666", song.font_lyrics,
-                              italic=True, bd=_BD(is_note=True), first=first)
+                              italic=True, bd=_BD(tag=line.singer or line.tag or "", is_note=True), first=first)
                     first = False
                     idx += 1
                     continue
@@ -670,30 +709,33 @@ class EditorWindow(QMainWindow):
                     if (cpl > 0 and not nxt.is_chord and not nxt.is_note
                             and nxt.text.strip() and len(nxt.text) > cpl):
                         color = nxt.color or section.color or "#ffffff"
-                        tag   = nxt.singer or ("" if nxt.color else (section.singer or ""))
+                        tag   = nxt.singer or nxt.tag or section.singer or ""
+                        names = {transpose_chord(n, song.transpose): n for _, n in line.chord_positions}
+                        split = 'head'
                         slices = _wrap_splits(nxt.text, cpl)
                         tp_pos = [(c, transpose_chord(n, song.transpose)) for c, n in line.chord_positions] if song.transpose else line.chord_positions
                         for i, (s0, s1) in enumerate(slices):
                             c_end = chord_slice_end(slices, i)
                             chord_chunk = _rebuild_chord_text(line.chord_positions, s0, c_end)
                             lyric_chunk = nxt.text[s0:s1]
-                            is_cont = (i > 0)
                             # Bloc accord (seulement s'il y a des accords sur cette tranche)
                             if chord_chunk:
                                 display_chunk = _rebuild_chord_text(tp_pos, s0, c_end) if song.transpose else chord_chunk
                                 self._ins(cursor, display_chunk, song.chord_color, song.font_chords,
                                           bd=_BD(is_chord=True,
-                                                 is_split=is_cont,
-                                                 full_text=line.text if i == 0 else ''),
+                                                 tag=line.singer or line.tag or "",
+                                                 split=split, shown=display_chunk,
+                                                 source=chord_chunk, names=names),
                                           first=first)
                                 first = False
+                                split = 'cont'
                             # Bloc parole
                             self._ins(cursor, lyric_chunk, color, song.font_lyrics,
                                       bd=_BD(tag=tag,
-                                             is_split=is_cont,
-                                             full_text=nxt.text if i == 0 else ''),
+                                             split=split, shown=lyric_chunk),
                                       first=first)
                             first = False
+                            split = 'cont'
                         idx += 2
                         continue
 
@@ -701,16 +743,20 @@ class EditorWindow(QMainWindow):
                 if line.is_chord:
                     display_text = _transpose_chord_text(line.chord_positions, song.transpose) if song.transpose else line.text
                     self._ins(cursor, display_text, song.chord_color, song.font_chords,
-                              bd=_BD(is_chord=True, full_text=line.text if song.transpose else ''),
+                              bd=_BD(is_chord=True, tag=line.singer or line.tag or "",
+                                     shown=display_text, source=line.text,
+                                     names={transpose_chord(n, song.transpose): n
+                                            for _, n in line.chord_positions}),
                               first=first)
                 else:
                     color = line.color or section.color or "#ffffff"
-                    effective_tag = line.singer or ("" if line.color else (section.singer or ""))
+                    effective_tag = line.singer or line.tag or section.singer or ""
                     self._ins(cursor, line.text, color, song.font_lyrics,
                               bd=_BD(tag=effective_tag), first=first)
                 first = False
                 idx += 1
 
+        self._edit.setUndoRedoEnabled(True)
         self._edit.blockSignals(False)
         tc = QTextCursor(self._edit.document())
         self._edit.setTextCursor(tc)
@@ -903,14 +949,37 @@ class EditorWindow(QMainWindow):
         last_block  = doc.findBlock(max(s, e - 1))
         cursor.beginEditBlock()
         block = first_block
+        done = set()
         while block.isValid():
-            bd = block.userData()
-            if bd is None:
-                bd = _BD(); block.setUserData(bd)
-            fn(block, bd)
+            # Une ligne coupée en plusieurs morceaux change de prénom en entier.
+            for part in self._line_parts(block):
+                if part.blockNumber() in done:
+                    continue
+                done.add(part.blockNumber())
+                bd = part.userData()
+                if bd is None:
+                    bd = _BD(); part.setUserData(bd)
+                fn(part, bd)
             if block == last_block: break
             block = block.next()
         cursor.endEditBlock()
+
+    @staticmethod
+    def _line_parts(block) -> list:
+        """Blocs de paroles qui forment la même ligne que `block`."""
+        def split(b):
+            bd = b.userData() if b.isValid() else None
+            return bd.split if bd else ''
+        if not split(block) or block.userData().is_chord:
+            return [block]
+        first = block
+        while split(first) == 'cont' and split(first.previous()):
+            first = first.previous()
+        parts, b = [first], first.next()
+        while split(b) == 'cont':
+            parts.append(b)
+            b = b.next()
+        return [b for b in parts if not b.userData().is_chord]
 
     # ── Réactions aux changements de paramètres ───────────────────────────────
 
@@ -992,7 +1061,7 @@ class EditorWindow(QMainWindow):
                 if bd.tag.lower() == key:
                     if bd.is_section:
                         self._reformat_section_block(b, bd)
-                    else:
+                    elif not bd.is_note and not bd.is_chord:
                         _recolor(b, color)
             self._iter_blocks(lambda b, bd: bool(bd.tag), apply)
             self._rebuild_tag_buttons(self._song)
@@ -1035,7 +1104,7 @@ class EditorWindow(QMainWindow):
                 bd.tag = ""
                 if bd.is_section:
                     self._render_section_block(b, bd)
-                else:
+                elif not bd.is_note and not bd.is_chord:
                     _recolor(b, "#ffffff")
         self._iter_blocks(lambda b, bd: bool(bd.tag), clear)
         if self._song:
@@ -1077,6 +1146,7 @@ class EditorWindow(QMainWindow):
             lines.append("AfficherAccords: non")
         if p.speed():
             lines.append(f"Vitesse: {p.speed()}")
+        lines += s.extra_header
         if s.tag_names:
             lines.append("")
             for key, orig in s.tag_names.items():
@@ -1120,33 +1190,75 @@ class EditorWindow(QMainWindow):
         super().resizeEvent(event)
         self._rebuild_timer.start()
 
+    def _chord_source(self, text: str, bd) -> str:
+        """Accords à enregistrer pour une ligne affichée : la transposition est retirée."""
+        if bd and bd.is_chord and text == bd.shown:
+            return bd.source
+        if not self._shown_transpose or not is_chord_line(text):
+            return text
+        names = bd.names if bd else {}
+        return _rebuild_chord_text(
+            [(col, names.get(name) or transpose_chord(name, -self._shown_transpose))
+             for col, name in extract_chord_positions(text)], 0)
+
     def _extract_content(self) -> str:
         lines = []
+        # Ligne coupée en cours de recollage : accords, paroles, et leurs prénoms.
+        chords, chord_tag = "", ""
+        lyrics, lyric_tag = None, ""
+        last_shown = ""
+
+        def with_tag(text, tag):
+            return text + (f" @{tag}" if tag else "")
+
+        def flush():
+            nonlocal chords, lyrics
+            if chords:
+                lines.append(with_tag(chords, chord_tag))
+            if lyrics is not None:
+                lines.append(with_tag(lyrics, lyric_tag) if lyrics.strip() else " ")
+            chords, lyrics = "", None
+
         block = self._edit.document().begin()
         while block.isValid():
             text = block.text()
             bd   = block.userData()
+            tag  = bd.tag if bd else ""
+            split = bd.split if bd else ""
 
-            # Blocs de continuation : ignorés (leur contenu est dans full_text du 1er bloc)
-            if bd and bd.is_split:
-                block = block.next()
-                continue
+            if split != 'cont':
+                flush()
 
-            tag    = bd.tag if bd else ""
-            is_sec = (bd and bd.is_section) or bool(re.match(r'^\s*\[', text))
-
-            if not text.strip():
+            if split and bd.is_chord:
+                chunk = self._chord_source(text, bd)
+                if chunk.strip():
+                    # Même colonne que dans le morceau, décalée des paroles qui précèdent.
+                    col = len(lyrics or "") + len(chunk) - len(chunk.lstrip())
+                    chords = chords.ljust(max(col, len(chords) + 1) if chords else col) + chunk.strip()
+                    chord_tag = tag
+            elif split:
+                if lyrics is None:
+                    lyrics, lyric_tag = text, tag
+                else:
+                    # L'espace de fin d'un morceau est invisible : on le remet s'il a été effacé.
+                    if (last_shown.endswith(" ") and lyrics and text
+                            and not lyrics.endswith(" ") and not text.startswith(" ")):
+                        lyrics += " "
+                    lyrics += text
+                last_shown = bd.shown
+            elif not text.strip():
                 lines.append(" ")
-            elif is_sec:
-                clean = re.sub(r'\s*▸.*$', '', text).strip()
-                lines.append(clean + (f"@{tag}" if tag else ""))
+            elif m := _SECTION_RE.match(re.sub(r'\s*▸.*$', '', text).strip()):
+                arrow = re.search(r'▸\s*(\w+)', text)
+                singer = arrow.group(1) if arrow else m.group(2)
+                lines.append(f"[{m.group(1)}]" + (f"@{singer}" if singer else ""))
             else:
-                # Si ce bloc est le 1er d'une paire scindée, restaurer le texte complet
-                # (full_text = texte d'origine avant découpage)
-                full = bd.full_text if bd and bd.full_text else text
-                lines.append(full + (f" @{tag}" if tag else ""))
+                if is_chord_line(text):
+                    text = self._chord_source(text, bd)
+                lines.append(with_tag(text, "" if bd and bd.is_section else tag))
 
             block = block.next()
+        flush()
         return '\n'.join(lines)
 
     # ── État ─────────────────────────────────────────────────────────────────

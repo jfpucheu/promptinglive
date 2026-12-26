@@ -24,6 +24,10 @@
 | `[Chorus]@Vanessa` | Section entière en couleur de Vanessa |
 | `J'ai un rêve @Guillaume` | Ligne individuelle en couleur de Guillaume |
 
+Le texte placé avant la première section est affiché comme une section sans titre ; un fichier sans aucune section est accepté.
+
+L'éditeur garde à l'enregistrement les prénoms `@Prenom` non définis dans l'en-tête et les balises d'en-tête inconnues (`Tempo: 120`, un seul mot avant les deux-points). Ces dernières ne sont pas affichées.
+
 ## Couleurs disponibles
 
 `rouge` `bleu` `vert` `orange` `jaune` `violet` `cyan` `rose` `blanc` `gris` — ou en anglais : `red` `blue` `green` `yellow` `purple` `pink` `white` `gray`

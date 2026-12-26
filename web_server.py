@@ -179,6 +179,7 @@ class PromptWebServer:
         self._last_setlist: list = []       # titres quand le prompteur est arrêté
         self._titles: list = []             # titres courants (pour l'overlay iPad)
         self._current_index: int = -1
+        self._last_block: int = 0           # bloc affiché en haut, pour un iPad qui se (re)connecte
         self._autoscroll: bool = False
         self._commands: deque = deque(maxlen=MAX_PENDING_COMMANDS)
         self._zeroconf = None
@@ -216,6 +217,7 @@ class PromptWebServer:
         """Envoie le contenu d'une nouvelle chanson à tous les clients."""
         with self._lock:
             self._last_html = html
+            self._last_block = 0
         self._broadcast({"type": "song", "html": html})
 
     def push_setlist(self, titles: "list[str]"):
@@ -230,6 +232,8 @@ class PromptWebServer:
 
     def push_scroll_line(self, index: int):
         """Envoie l'index du paragraphe visible en haut du viewport."""
+        with self._lock:
+            self._last_block = int(index)
         self._broadcast({"type": "scroll_line", "index": int(index)})
 
     def push_autoscroll(self, active: bool):
@@ -331,6 +335,8 @@ class PromptWebServer:
                 msgs.append({"type": "navigate", "index": self._current_index,
                              "titles": self._titles})
             msgs.append({"type": "autoscroll", "active": self._autoscroll})
+            if self._last_block > 0:
+                msgs.append({"type": "scroll_line", "index": self._last_block})
         elif self._last_setlist:
             msgs.append({"type": "setlist", "songs": self._last_setlist})
         return msgs

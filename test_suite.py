@@ -656,6 +656,348 @@ class TestEditorHelpers(unittest.TestCase):
             self.assertEqual(os.listdir(d), ["a.prompt"])
 
 
+
+# ─── Contenu jamais perdu ─────────────────────────────────────────────────────
+
+class TestNothingLostByParser(unittest.TestCase):
+
+    def test_text_without_section_is_kept(self):
+        song = parse_prompt_text("Titre: X\n\nPremière ligne\nAm  G\nDeuxième")
+        self.assertEqual([l.text for l in song.sections[0].lines],
+                         ["Première ligne", "Am  G", "Deuxième"])
+        self.assertTrue(song.sections[0].lines[1].is_chord)
+
+    def test_text_before_first_section_is_kept(self):
+        song = parse_prompt_text("Titre: X\nIntro parlée\n\n[V]\nabc")
+        self.assertEqual([s.label for s in song.sections], ["", "V"])
+        self.assertEqual(song.sections[0].lines[0].text, "Intro parlée")
+
+    def test_unknown_header_key_is_kept_but_not_shown(self):
+        song = parse_prompt_text("Titre: X\nTempo: 120\n\n[V]\nabc")
+        self.assertEqual(song.extra_header, ["Tempo: 120"])
+        self.assertEqual([s.label for s in song.sections], ["V"])
+
+    def test_undefined_tag_is_kept(self):
+        song = parse_prompt_text("[V]@Zoe\nabc @Zoe")
+        self.assertEqual((song.sections[0].tag, song.sections[0].lines[0].tag), ("Zoe", "Zoe"))
+        self.assertIsNone(song.sections[0].lines[0].singer)
+
+
+class TestTransposeSpacing(unittest.TestCase):
+
+    def test_longer_chord_pushes_the_next_one(self):
+        for src, expected in (("C/G F", "C#/G# F#"), ("C D", "C# D#"), ("C   D", "C#  D#")):
+            self.assertEqual(_transpose_chord_text(extract_chord_positions(src), 1), expected)
+
+
+class TestRenderSources(unittest.TestCase):
+
+    def test_sources_survive_zoom_split_and_hidden_chords(self):
+        from renderer import render_blocks
+        song = parse_prompt_text("Notes: n\n[V]\nAm   G\nune ligne assez longue pour etre coupee\nfin")
+        full, split, hidden = (render_blocks(song, **k)[1] for k in
+                               ({}, {"chars_per_line": 12}, {"show_chords": False}))
+        for sources in (full, split, hidden):
+            self.assertEqual(sources, sorted(sources))
+            self.assertEqual(set(sources), set(full))
+        self.assertGreater(len(split), len(full))
+
+    def test_one_source_per_block(self):
+        from renderer import render_blocks
+        html, sources = render_blocks(parse_prompt_text("Notes: n\n[V]\nAm\nabc\n\n(note)"))
+        self.assertEqual(html.count("data-block="), len(sources))
+
+
+class TestReconnectPosition(unittest.TestCase):
+
+    def test_new_client_gets_scroll_position(self):
+        from web_server import PromptWebServer
+        srv = PromptWebServer(0)
+        srv.push_song("<p>a</p>")
+        self.assertNotIn("scroll_line", [m["type"] for m in srv._initial_state()])
+        srv.push_scroll_line(12)
+        self.assertEqual(srv._initial_state()[-1], {"type": "scroll_line", "index": 12})
+        srv.push_song("<p>b</p>")
+        self.assertNotIn("scroll_line", [m["type"] for m in srv._initial_state()])
+
+
+def _qt_app():
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = _QApp.instance() or _QApp([])
+    import main
+    main._load_bundled_fonts()
+    return app
+
+
+@unittest.skipUnless(_HAS_QT, "PyQt6 non installé")
+class TestEditorKeepsEverything(unittest.TestCase):
+    """Ouvrir, modifier et enregistrer une chanson ne doit rien effacer."""
+
+    LONG = "Une ligne de paroles bien trop longue pour tenir dans la fenetre de cet editeur de chansons"
+    _windows: list = []
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _qt_app()
+
+    def open(self, text):
+        import os, tempfile
+        from editor import EditorWindow
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = os.path.join(tmp.name, "01_a.prompt")
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(text)
+        self.ed = EditorWindow(tmp.name, font_family="PT Mono")
+        self.ed.show()
+        self.app.processEvents()
+        self.ed._rebuild_splits()   # ce que déclenche le premier redimensionnement
+        self._windows.append(self.ed)   # un minuteur de l'éditeur vit encore 2,5 s après _save()
+        self.addCleanup(self.ed._set_modified, False)
+
+    def saved(self):
+        self.assertTrue(self.ed._save())
+        with open(self.path, encoding="utf-8") as f:
+            text = f.read()
+        return text[text.index("\n\n"):].strip("\n ")
+
+    def block(self, n):
+        return self.ed._edit.document().findBlockByNumber(n)
+
+    def find(self, text):
+        return next(n for n in range(self.ed._edit.document().blockCount())
+                    if text in self.block(n).text())
+
+    def put_cursor(self, n, col):
+        c = self.ed._edit.textCursor()
+        c.setPosition(self.block(n).position() + col)
+        self.ed._edit.setTextCursor(c)
+
+    def type(self, n, col, text):
+        from PyQt6.QtTest import QTest
+        self.put_cursor(n, col)
+        QTest.keyClicks(self.ed._edit, text)
+
+    def enter(self, n, col):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        self.put_cursor(n, col)
+        QTest.keyClick(self.ed._edit, Qt.Key.Key_Return)
+
+    def test_open_and_save_keeps_chords(self):
+        body = ("[V]\n" + " " * 40 + "G      Am/E\n" + self.LONG + "\n"
+                "        G\nWith or without you\nD   A\nfin")
+        for size in (28, 60, 100):
+            for transpose in (0, 1, -3):
+                with self.subTest(size=size, transpose=transpose):
+                    self.open(f"TailleParoles: {size}\nTransposition: {transpose}\n\n{body}")
+                    self.assertEqual(self.saved(), body)
+
+    def test_edit_every_part_of_a_split_line(self):
+        self.open(f"TailleParoles: 60\n\n[V]\nAm\n{self.LONG}")
+        last = self.ed._edit.document().blockCount() - 1
+        self.assertGreater(last, 3)
+        self.type(last, 0, "YY")
+        self.type(self.find("Une ligne"), 0, "XX")
+        self.assertEqual(self.saved(), "[V]\nAm\nXX" + self.LONG.replace(
+            self.block(last).text()[2:], self.block(last).text()))
+
+    def test_erased_space_between_parts_is_restored(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        self.open(f"TailleParoles: 60\n\n[V]\nAm\n{self.LONG}")
+        n = self.find("Une ligne")
+        self.put_cursor(n, len(self.block(n).text()))
+        QTest.keyClick(self.ed._edit, Qt.Key.Key_Backspace)
+        self.assertEqual(self.saved(), f"[V]\nAm\n{self.LONG}")
+
+    def test_enter_in_a_split_line_cuts_it_once(self):
+        self.open(f"TailleParoles: 60\n@Bob: rouge\n\n[V]\nAm\n{self.LONG} @Bob")
+        self.enter(self.find("Une ligne"), 10)
+        self.assertTrue(self.saved().endswith(
+            f"[V]\nAm\n{self.LONG[:10]} @Bob\n{self.LONG[10:]} @Bob"))
+        self.ed._edit.undo()
+        self.assertTrue(self.saved().endswith(f"[V]\nAm\n{self.LONG} @Bob"))
+
+    def test_edit_transposed_chords(self):
+        self.open("Transposition: 2\n\n[V]\nBb  G\nabc")
+        self.type(1, len(self.block(1).text()), " E")
+        self.assertEqual(self.saved(), "[V]\nBb  G D\nabc")
+
+    def test_changing_transposition_keeps_original_chords(self):
+        self.open("Transposition: 2\n\n[V]\nBb  G/B\nabc")
+        self.ed._panel._sz_transpose.setValue(5)
+        self.assertEqual(self.saved(), "[V]\nBb  G/B\nabc")
+        self.ed._rebuild_splits()
+        self.assertEqual(self.saved(), "[V]\nBb  G/B\nabc")
+
+    def test_large_transposition_kept(self):
+        self.open("Transposition: 18\n\n[V]\nabc")
+        self.saved()
+        with open(self.path, encoding="utf-8") as f:
+            self.assertIn("Transposition: 18\n", f.read())
+
+    def test_text_outside_sections_and_unknown_keys_kept(self):
+        self.open("Titre: X\nTempo: 120\n\nintro\n\n[V]\nabc")
+        self.assertEqual(self.saved(), "intro\n \n[V]\nabc")
+        with open(self.path, encoding="utf-8") as f:
+            self.assertIn("Tempo: 120\n", f.read())
+        self.open("juste des paroles\nsans section")
+        self.assertEqual(self.saved(), "juste des paroles\nsans section")
+
+    def test_every_tag_kept(self):
+        body = "[V]@Zoe\nabc @Zoe\n(solo) @Bob\nAm @Bob\ndef @Bob"
+        self.open(f"@Bob: rouge\n\n{body}")
+        self.assertTrue(self.saved().endswith(body))
+
+    def test_enter_before_section_keeps_singer(self):
+        self.open("@Bob: rouge\n\n[A]\nx @Bob\n[V]@Bob\nabc @Bob")
+        self.enter(self.find("[V]"), 0)
+        self.assertTrue(self.saved().endswith("x @Bob\n \n[V]@Bob\nabc @Bob"))
+
+    def test_tag_applies_to_the_whole_split_line(self):
+        self.open(f"TailleParoles: 60\n@Bob: rouge\n\n[V]\nAm\n{self.LONG}")
+        self.put_cursor(self.ed._edit.document().blockCount() - 1, 0)
+        self.ed._apply_tag("Bob", "#FF5555")
+        self.assertTrue(self.saved().endswith(f"Am\n{self.LONG} @Bob"))
+
+    def test_undo_does_not_erase_the_opened_song(self):
+        self.open("[V]\nabc")
+        self.assertFalse(self.ed._edit.document().isUndoAvailable())
+
+
+@unittest.skipUnless(_HAS_QT, "PyQt6 non installé")
+class TestStage(unittest.TestCase):
+    """Fenêtres réelles : le texte affiché en concert ne saute pas."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _qt_app()
+
+    def setUp(self):
+        import os, tempfile
+        from unittest import mock
+        from PyQt6.QtCore import QSettings
+        import main
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        for i, name in enumerate("ABC"):
+            self.write(f"0{i + 2}_{name}.prompt", name)
+        ini = os.path.join(tmp.name, "reglages.ini")
+        # Ni préférences de l'utilisateur, ni veille, ni réseau pendant les tests.
+        for target, value in (("main._settings", lambda: QSettings(ini, QSettings.Format.IniFormat)),
+                              ("main._prevent_sleep", lambda: None),
+                              ("main.ControlWindow._ask_directory", lambda _self: None),
+                              ("web_server.PromptWebServer.start", lambda _self: "http://test")):
+            p = mock.patch(target, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.win = main.ControlWindow()
+        self.addCleanup(self.app.removeEventFilter, self.win._pedal_filter)
+        self.addCleanup(self.win.close)
+        self.sent = []
+        self.win._web_server._broadcast = self.sent.append
+        self.win._last_dir = self.dir
+        self.win._reload()
+
+    def write(self, filename, title):
+        import os
+        lines = "\n".join(f"Am      G\nligne {i}" for i in range(60))
+        with open(os.path.join(self.dir, filename), "w", encoding="utf-8") as f:
+            f.write(f"Titre: {title}\n\n[V]\n{lines}\n")
+
+    def launch(self, screens=1):
+        from PyQt6.QtTest import QTest
+        self.win._selected_screens = lambda: [self.app.primaryScreen()] * screens
+        self.win._launch(0)
+        QTest.qWait(300)   # premier redimensionnement
+        return self.win._prompters[0]
+
+    def top_line(self, p):
+        """Première parole visible (les accords au-dessus en font partie)."""
+        from PyQt6.QtCore import QPoint
+        b = p.view.cursorForPosition(QPoint(0, 1)).block()
+        while not b.text().startswith("ligne"):
+            b = b.next()
+        return b.text()
+
+    def key(self, p, key):
+        from PyQt6.QtTest import QTest
+        QTest.keyClick(p.view, key)
+
+    def test_new_song_starts_at_top_during_scroll_animation(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        p = self.launch()
+        p.view.verticalScrollBar().setValue(1000)
+        self.key(p, Qt.Key.Key_Down)
+        QTest.qWait(50)
+        p.next_song()
+        QTest.qWait(450)
+        self.assertEqual((p.current_index, p.view.verticalScrollBar().value()), (1, 0))
+
+    def test_double_up_on_first_song_stays_at_top(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        p = self.launch()
+        self.key(p, Qt.Key.Key_Up)
+        self.key(p, Qt.Key.Key_Up)
+        QTest.qWait(200)
+        self.assertEqual(p.view.verticalScrollBar().value(), 0)
+
+    def test_position_kept_by_zoom_chords_and_save(self):
+        p = self.launch()
+        sb = p.view.verticalScrollBar()
+        sb.setValue(1000)
+        line = self.top_line(p)
+        p.view.toggle_auto_scroll()
+        for action in (p._zoom_in, p._zoom_in, p._zoom_out, p._toggle_chords, p._toggle_chords):
+            action()
+            self.assertEqual(self.top_line(p), line, action.__name__)
+        self.assertTrue(p.view._auto_active)
+        p.view.stop_auto_scroll()
+        pos = sb.value()
+        for action in (self.win._reload, p._reload_current):
+            action()
+            self.assertAlmostEqual(sb.value(), pos, delta=1)
+
+    def test_reload_follows_the_song_not_its_number(self):
+        p = self.launch()
+        p.next_song()
+        self.write("01_Z.prompt", "Z")
+        self.win._reload()
+        self.assertEqual((p.current_index, p.songs[p.current_index].title), (2, "B"))
+
+    def test_ipad_receives_position_after_refresh(self):
+        from PyQt6.QtTest import QTest
+        p = self.launch()
+        p.view.verticalScrollBar().setValue(1000)
+        QTest.qWait(60)
+        self.sent.clear()
+        p._zoom_in()
+        QTest.qWait(60)
+        self.assertEqual([m["type"] for m in self.sent], ["song", "scroll_line"])
+        self.assertGreater(self.sent[1]["index"], 0)
+
+    def test_second_screen_feeds_ipad_when_first_closes(self):
+        first = self.launch(screens=2)
+        second = self.win._prompters[1]
+        first.close()
+        self.sent.clear()
+        second.next_song()
+        self.assertIn("song", [m["type"] for m in self.sent])
+        second.view.toggle_auto_scroll()
+        self.assertEqual(self.sent[-1], {"type": "autoscroll", "active": True})
+
+    def test_zoom_on_second_screen_leaves_first_in_place(self):
+        first = self.launch(screens=2)
+        first.view.verticalScrollBar().setValue(1000)
+        self.win._prompters[1]._zoom_in()
+        self.assertEqual(first.view.verticalScrollBar().value(), 1000)
+
+
 # ─── Sécurité du serveur web ──────────────────────────────────────────────────
 
 class TestWebSecurityHelpers(unittest.TestCase):

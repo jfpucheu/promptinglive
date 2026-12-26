@@ -66,7 +66,11 @@ Objet central passé partout.
 - `_reformat_section_block()` : met à jour couleurs/taille d'un bloc section (via `mergeCharFormat` — visuellement fiable)
 - **IMPORTANT** : `mergeCharFormat` fonctionne visuellement dans `beginEditBlock` ; `insertText` ne repeint pas. Utiliser `_reformat_section_block` pour les changements de couleur/taille, `_render_section_block` pour les changements de texte.
 
+- **Lignes coupées** : une ligne plus large que la fenêtre est affichée en plusieurs blocs (`_BD.split` = `head`, puis `cont`). `_extract_content()` les recolle depuis le texte **affiché** : ne jamais enregistrer un texte mémorisé à la place, les modifications seraient perdues
+- **Transposition** : les accords affichés sont transposés de `_shown_transpose` ; `_chord_source()` retire la transposition à l'enregistrement et garde l'écriture d'origine (`Bb`, pas `A#`)
+
 ### `render_html()` (renderer.py)
+- `render_blocks()` renvoie aussi le repère de ligne de chaque bloc, stable quel que soit le zoom : `PrompterWindow._redisplay()` s'en sert pour garder la position de lecture (zoom, accords, enregistrement, redimensionnement). `_display()` seul revient en haut
 - Paramètres : `song`, `zoom`, `show_chords`, `font_family`
 - Les lignes d'accords utilisent `_chord_spans()` : les noms d'accords sont rendus à `fs_chords`, les **espaces à `fs_lyrics`**, et la **dernière lettre de chaque accord** porte un `letter-spacing` = `0.6 × (fs_lyrics − fs_chords) × len(accord)` : un accord occupe exactement ses colonnes de paroles (sans ça, chaque lettre d'accord décalait les accords suivants de ≈ 12 px en 60/40). Vérifié par `TestQtAlignment` (Qt) et mesuré à 0 px dans Chrome
 - Découpage accords/paroles (`chars_per_line`) : la dernière tranche prend tous les accords restants (`chord_slice_end`) — sinon les accords placés après la fin des paroles disparaissaient

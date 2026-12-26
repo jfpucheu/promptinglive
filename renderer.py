@@ -42,16 +42,18 @@ def _rebuild_chord_text(positions: list, col_start: int, col_end: "int | None" =
 
     col_end=None prend tous les accords à partir de col_start : c'est le cas de
     la dernière tranche, pour ne pas perdre les accords placés après la fin des paroles.
+
+    Un accord allongé par la transposition (F → F#) pousse le suivant : il reste
+    toujours une espace entre deux accords, sinon « C/G F » devenait « C#/GF# ».
     """
     chunk = [(p - col_start, n) for p, n in positions
              if p >= col_start and (col_end is None or p < col_end)]
     if not chunk:
         return ""
-    size = max(cp + len(name) for cp, name in chunk)
-    buf = [' '] * size
+    text = ""
     for cp, name in chunk:
-        buf[cp:cp + len(name)] = name
-    return ''.join(buf).rstrip()
+        text = text.ljust(max(cp, len(text) + 1) if text else cp) + name
+    return text.rstrip()
 
 
 def _wrap_splits(text: str, cols: int) -> list:
@@ -134,18 +136,33 @@ class _HtmlBuilder:
         self.parts: list = []
         self.block = 0
         self.p_style = p_style
+        self.source = 0            # repère de la ligne de chanson en cours
+        self.sources: list = []    # repère de chaque bloc
 
     def para(self, inner: str, kind: str = "", extra_style: str = ""):
         type_attr = f' data-type="{kind}"' if kind else ""
         self.parts.append(
             f'<p style="{self.p_style}{extra_style}"{type_attr} data-block="{self.block}">{inner}</p>'
         )
+        self.sources.append(self.source)
         self.block += 1
 
 
 def render_html(song: Song, zoom: float = 1.0, show_chords: "bool | None" = None,
                 font_family: str = DEFAULT_FONT_FAMILY,
                 chars_per_line: int = 0) -> str:
+    return render_blocks(song, zoom, show_chords, font_family, chars_per_line)[0]
+
+
+def render_blocks(song: Song, zoom: float = 1.0, show_chords: "bool | None" = None,
+                  font_family: str = DEFAULT_FONT_FAMILY,
+                  chars_per_line: int = 0) -> "tuple[str, list]":
+    """HTML de la chanson et, pour chaque bloc, le repère croissant de sa ligne d'origine.
+
+    Les numéros de blocs changent avec le zoom et l'affichage des accords, pas
+    ces repères : ils servent à garder la position de lecture. Une ligne
+    d'accords et la parole qui la suit partagent le même repère.
+    """
     fs_lyrics  = max(8, int(song.font_lyrics  * zoom))
     fs_chords  = max(8, int(song.font_chords  * zoom))
     fs_section = max(8, int(song.font_section * zoom))
@@ -173,10 +190,12 @@ def render_html(song: Song, zoom: float = 1.0, show_chords: "bool | None" = None
             f'<span style="color:{_NOTE_COLOR};font-style:italic;font-size:{fs_section}px;">'
             f'{esc(song.notes)}</span></p>'
         )
+        out.sources.append(out.source)
         out.block += 1
 
     for section in song.sections:
         section_tag_color = _safe_color(section.color, "") or None
+        out.source += 1
         if section.label:
             singer_html = ""
             if section.singer:
@@ -194,6 +213,8 @@ def render_html(song: Song, zoom: float = 1.0, show_chords: "bool | None" = None
         idx = 0
         while idx < len(lines):
             line = lines[idx]
+            if idx == 0 or not lines[idx - 1].is_chord:
+                out.source += 1
             idx += 1
 
             if line.is_chord and not show:
@@ -235,5 +256,6 @@ def render_html(song: Song, zoom: float = 1.0, show_chords: "bool | None" = None
 
             lyric(line.text, _safe_color(line.color, "") or section_tag_color or _LYRIC_COLOR)
 
-    return (f'<div style="font-family:{_safe_font_family(font_family)};white-space:pre-wrap;">'
+    html = (f'<div style="font-family:{_safe_font_family(font_family)};white-space:pre-wrap;">'
             + "".join(out.parts) + "</div>")
+    return html, out.sources
