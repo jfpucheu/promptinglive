@@ -113,6 +113,7 @@ class PromptLine:
     text: str
     color: Optional[str] = None   # None = hérite de la section ou blanc
     singer: Optional[str] = None  # prénom à afficher si balise sur la ligne
+    tag: Optional[str] = None     # balise telle qu'écrite, même si l'en-tête ne la définit pas
     is_chord: bool = False
     is_note: bool = False
     chord_positions: list = field(default_factory=list)  # [(col, "Am"), ...] pour les lignes d'accords
@@ -123,6 +124,7 @@ class Section:
     label: str
     color: Optional[str] = None
     singer: Optional[str] = None  # prénom à afficher sur la section
+    tag: Optional[str] = None     # balise telle qu'écrite, même si l'en-tête ne la définit pas
     lines: list[PromptLine] = field(default_factory=list)
 
 
@@ -145,6 +147,7 @@ class Song:
     show_chords:    bool = True
     transpose:      int  = 0
     speed:          Optional[int] = None  # 1–10, None = vitesse globale (clé : Vitesse:)
+    extra_header:   list[str] = field(default_factory=list)  # « Clé: valeur » inconnues, gardées à l'enregistrement
 
 
 # [Label]  ou  [Label]@Tag
@@ -153,6 +156,8 @@ _SECTION_RE = re.compile(r'^\[([^\]]+)\]\s*(?:@(\w+))?\s*$')
 _TRAILING_TAG_RE = re.compile(r'\s+@(\w+)\s*$')
 # Définition en en-tête : @Tag: couleur
 _DEF_RE = re.compile(r'^@(\w+)\s*:\s*(.+)')
+# Clé d'en-tête inconnue : « Tempo: 120 »
+_UNKNOWN_KEY_RE = re.compile(r'^[^\W\d_]\w*:\s*\S')
 
 
 def parse_prompt(file_path: str) -> Song:
@@ -186,6 +191,10 @@ def _parse_lines(lines: list, file_path: str) -> Song:
     # ── En-tête ───────────────────────────────────────────────────────────────
     i = 0
     header_notes: list[str] = []
+    extra_header: list[str] = []
+    # Texte placé avant la première section : c'est du contenu, affiché et
+    # enregistré comme une section sans titre.
+    preamble: list[str] = []
     while i < len(lines):
         line = lines[i]
         if _SECTION_RE.match(line.strip()):
@@ -193,7 +202,10 @@ def _parse_lines(lines: list, file_path: str) -> Song:
         stripped = line.strip()
         sl = stripped.lower()
         if stripped.startswith('('):
-            header_notes.append(stripped)
+            if preamble:
+                preamble.append(line)
+            else:
+                header_notes.append(stripped)
             i += 1
             continue
         if sl.startswith("titre:"):
@@ -221,7 +233,15 @@ def _parse_lines(lines: list, file_path: str) -> Song:
             original = m.group(1)
             tags[original.lower()] = resolve_color(m.group(2))
             tag_names[original.lower()] = original  # préserve la casse du prénom
+        elif preamble:
+            preamble.append(line)
+        elif _UNKNOWN_KEY_RE.match(stripped):
+            extra_header.append(stripped)
+        elif stripped:
+            preamble.append(line)
         i += 1
+
+    lines, i = preamble + lines[i:], 0
 
     # ── Contenu ───────────────────────────────────────────────────────────────
     current: Optional[Section] = None
@@ -243,7 +263,7 @@ def _parse_lines(lines: list, file_path: str) -> Song:
             tag_key    = m.group(2).lower() if m.group(2) else None
             tag_color  = tags.get(tag_key) if tag_key else None
             tag_singer = tag_names.get(tag_key) if tag_key else None
-            current = Section(label=m.group(1), color=tag_color, singer=tag_singer)
+            current = Section(label=m.group(1), color=tag_color, singer=tag_singer, tag=m.group(2))
             continue
 
         # Ligne vide avant la première section : on ignore
@@ -262,10 +282,12 @@ def _parse_lines(lines: list, file_path: str) -> Song:
             tag_key    = tm.group(1).lower()
             line_color  = tags.get(tag_key)
             line_singer = tag_names.get(tag_key)
+            line_tag    = tm.group(1)
             text = line[:tm.start()].rstrip()
         else:
             line_color  = None
             line_singer = None
+            line_tag    = None
             text = line
 
         is_note = text.strip().startswith('(')
@@ -274,6 +296,7 @@ def _parse_lines(lines: list, file_path: str) -> Song:
             text=text,
             color=line_color,
             singer=line_singer,
+            tag=line_tag,
             is_chord=is_chord,
             is_note=is_note,
             chord_positions=extract_chord_positions(text) if is_chord else [],
@@ -281,7 +304,9 @@ def _parse_lines(lines: list, file_path: str) -> Song:
 
     flush()
 
-    if header_notes and sections:
+    if header_notes:
+        if not sections:
+            sections.append(Section(label=""))
         for note in reversed(header_notes):
             sections[0].lines.insert(0, PromptLine(text=note, is_note=True))
 
@@ -301,6 +326,7 @@ def _parse_lines(lines: list, file_path: str) -> Song:
         show_chords=show_chords,
         transpose=transpose,
         speed=speed,
+        extra_header=extra_header,
     )
 
 
